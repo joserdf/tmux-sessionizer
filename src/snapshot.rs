@@ -158,7 +158,7 @@ pub fn build(
     }
 }
 
-fn is_shell(arg0: &str) -> bool {
+pub(crate) fn is_shell(arg0: &str) -> bool {
     let name = arg0
         .rsplit('/')
         .next()

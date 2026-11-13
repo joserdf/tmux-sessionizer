@@ -8,6 +8,7 @@
 //! Parsers are pure (fixture-tested); process and tmux I/O is isolated in the
 //! thin wrappers [`list_panes`] and [`foreground_argv`].
 
+use std::cell::OnceCell;
 use std::collections::{HashMap, HashSet};
 use std::process::Command;
 
@@ -425,10 +426,21 @@ pub fn cm_sessions(panes: &[Pane]) -> Vec<TmuxSession> {
     out
 }
 
-/// The agent running in a pane, from its foreground command. Node-wrapped
-/// installs (`pane_current_command` is `node`) are resolved from the argv,
-/// which `argv` reads only when needed.
-pub fn detect_agent(
+/// The agent running in a pane. A pane whose command is an agent (or a
+/// node-wrapped one) is resolved from that command. A shell leader instead has
+/// its foreground process group searched: an agent started under a wrapper
+/// (`bash x.sh` runs claude without `exec`) is a child of the shell, not the
+/// pane's command.
+pub fn detect_agent(command: &str, pane_pid: u32, procs: &ProcTable<'_>) -> Option<AgentKind> {
+    if crate::snapshot::is_shell(command) {
+        return foreground_group_agent(procs, pane_pid);
+    }
+    agent_of_process(command, || procs.foreground_argv(pane_pid))
+}
+
+/// The agent a single process runs as, from its command name. A node-wrapped
+/// install is resolved from `argv`, which is read only for `node`.
+fn agent_of_process(
     command: &str,
     argv: impl FnOnce() -> Option<Vec<String>>,
 ) -> Option<AgentKind> {
@@ -448,14 +460,55 @@ pub fn detect_agent(
     })
 }
 
-/// Foreground process group of the terminal, from `/proc/<pid>/stat`
-/// (field 8, `tpgid`). The command name (field 2) may contain spaces and
-/// parens, so fields are counted after its closing paren.
-pub fn parse_tpgid(stat: &str) -> Option<u32> {
+/// The agent in the foreground process group of the terminal. Members are the
+/// processes whose `pgrp` is `tpgid`, the leader included. When several are
+/// agents, the one nearest `leader` wins.
+fn foreground_group_agent(procs: &ProcTable<'_>, leader: u32) -> Option<AgentKind> {
+    let tpgid = procs.stat(leader)?.tpgid?;
+    procs
+        .stats()
+        .iter()
+        .filter(|(_, s)| s.pgrp == tpgid)
+        .filter_map(|(&pid, s)| {
+            let kind = agent_of_process(&s.comm, || procs.argv(pid))?;
+            Some((procs.depth_below(leader, pid), pid, kind))
+        })
+        .min_by_key(|&(depth, pid, _)| (depth, pid))
+        .map(|(_, _, kind)| kind)
+}
+
+/// The `/proc/<pid>/stat` fields the agent lookup reads. The command name
+/// (field 2) may contain spaces and parens, so the rest is counted after its
+/// closing paren.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProcStat {
+    /// Command name, as `pane_current_command` shows it.
+    pub comm: String,
+    pub ppid: u32,
+    pub pgrp: u32,
+    /// Foreground process group of the controlling terminal, when there is one.
+    pub tpgid: Option<u32>,
+}
+
+/// Parse a `/proc/<pid>/stat` line into the fields the agent lookup reads.
+pub fn parse_stat(stat: &str) -> Option<ProcStat> {
+    let comm = stat.get(stat.find('(')? + 1..stat.rfind(')')?)?;
     let rest = &stat[stat.rfind(')')? + 1..];
-    // After ")": state(3) ppid(4) pgrp(5) session(6) tty_nr(7) tpgid(8).
-    let tpgid: i64 = rest.split_whitespace().nth(5)?.parse().ok()?;
-    u32::try_from(tpgid).ok().filter(|&p| p > 0)
+    // After ")": state(0) ppid(1) pgrp(2) session(3) tty_nr(4) tpgid(5).
+    let fields: Vec<&str> = rest.split_whitespace().collect();
+    let tpgid: i64 = fields.get(5)?.parse().ok()?;
+    Some(ProcStat {
+        comm: comm.to_string(),
+        ppid: fields.get(1)?.parse().ok()?,
+        pgrp: fields.get(2)?.parse().ok()?,
+        tpgid: u32::try_from(tpgid).ok().filter(|&p| p > 0),
+    })
+}
+
+/// Foreground process group of the terminal, from `/proc/<pid>/stat`
+/// (field 8, `tpgid`). `None` without a controlling terminal.
+pub fn parse_tpgid(stat: &str) -> Option<u32> {
+    parse_stat(stat)?.tpgid
 }
 
 /// Split a NUL-separated `/proc/<pid>/cmdline`. `None` when empty (zombie or
@@ -469,16 +522,109 @@ pub fn parse_cmdline(raw: &[u8]) -> Option<Vec<String>> {
     (!args.is_empty()).then_some(args)
 }
 
+/// Reads of `/proc`, behind a trait so the agent lookup can run on a fixture.
+pub trait ProcSource {
+    /// Pid of every process listed under `/proc`.
+    fn pids(&self) -> Vec<u32>;
+    /// `/proc/<pid>/stat` text, `None` once the process is gone.
+    fn stat(&self, pid: u32) -> Option<String>;
+    /// `/proc/<pid>/cmdline` bytes, `None` when unreadable.
+    fn cmdline(&self, pid: u32) -> Option<Vec<u8>>;
+}
+
+/// The live `/proc` of this machine.
+struct Procfs;
+
+impl ProcSource for Procfs {
+    fn pids(&self) -> Vec<u32> {
+        std::fs::read_dir("/proc")
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|entry| entry.file_name().to_str()?.parse().ok())
+            .collect()
+    }
+
+    fn stat(&self, pid: u32) -> Option<String> {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()
+    }
+
+    fn cmdline(&self, pid: u32) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    }
+}
+
 /// Full command line of the pane's foreground process. `None` when the
 /// foreground process is the pane's shell itself (an idle prompt) or it can't
 /// be read (exited between reads).
 pub fn foreground_argv(pane_pid: u32) -> Option<Vec<String>> {
-    let stat = std::fs::read_to_string(format!("/proc/{pane_pid}/stat")).ok()?;
-    let fg = parse_tpgid(&stat)?;
+    foreground_argv_in(&Procfs, pane_pid)
+}
+
+fn foreground_argv_in(source: &dyn ProcSource, pane_pid: u32) -> Option<Vec<String>> {
+    let fg = parse_tpgid(&source.stat(pane_pid)?)?;
     if fg == pane_pid {
         return None;
     }
-    parse_cmdline(&std::fs::read(format!("/proc/{fg}/cmdline")).ok()?)
+    parse_cmdline(&source.cmdline(fg)?)
+}
+
+/// One tick's view of `/proc`. Every process's stat is read in one pass, the
+/// first time a shell pane needs it; command lines are read only for the
+/// processes the lookup inspects.
+pub struct ProcTable<'a> {
+    source: &'a dyn ProcSource,
+    stats: OnceCell<HashMap<u32, ProcStat>>,
+}
+
+impl<'a> ProcTable<'a> {
+    pub fn new(source: &'a dyn ProcSource) -> Self {
+        Self {
+            source,
+            stats: OnceCell::new(),
+        }
+    }
+
+    fn stats(&self) -> &HashMap<u32, ProcStat> {
+        self.stats.get_or_init(|| {
+            self.source
+                .pids()
+                .into_iter()
+                .filter_map(|pid| Some((pid, parse_stat(&self.source.stat(pid)?)?)))
+                .collect()
+        })
+    }
+
+    fn stat(&self, pid: u32) -> Option<&ProcStat> {
+        self.stats().get(&pid)
+    }
+
+    fn argv(&self, pid: u32) -> Option<Vec<String>> {
+        parse_cmdline(&self.source.cmdline(pid)?)
+    }
+
+    fn foreground_argv(&self, pane_pid: u32) -> Option<Vec<String>> {
+        foreground_argv_in(self.source, pane_pid)
+    }
+
+    /// Parent links from `leader` down to `pid`; `usize::MAX` when `pid` is
+    /// not under `leader`.
+    fn depth_below(&self, leader: u32, pid: u32) -> usize {
+        let mut cur = pid;
+        let mut depth = 0;
+        while cur != leader {
+            let Some(stat) = self.stat(cur) else {
+                return usize::MAX;
+            };
+            cur = stat.ppid;
+            depth += 1;
+            // A parent cycle cannot end at `leader`; stop rather than loop.
+            if depth > self.stats().len() {
+                return usize::MAX;
+            }
+        }
+        depth
+    }
 }
 
 /// Refresh `states` for the current `panes`: drop vanished panes and
@@ -487,10 +633,19 @@ pub fn foreground_argv(pane_pid: u32) -> Option<Vec<String>> {
 /// A shell→agent switch keeps them: the agent's `SessionStart` hook can land
 /// before `pane_current_command` changes.
 pub fn refresh_states(states: &mut HashMap<String, PaneState>, panes: &[Pane]) {
+    refresh_states_in(states, panes, &Procfs);
+}
+
+/// [`refresh_states`] with the `/proc` reads taken from `source`.
+fn refresh_states_in(
+    states: &mut HashMap<String, PaneState>,
+    panes: &[Pane],
+    source: &dyn ProcSource,
+) {
     states.retain(|id, _| panes.iter().any(|p| &p.id == id));
+    let procs = ProcTable::new(source);
     for pane in panes {
-        let agent =
-            detect_agent(&pane.command, || foreground_argv(pane.pid)).map(|k| k.id().to_string());
+        let agent = detect_agent(&pane.command, pane.pid, &procs).map(|k| k.id().to_string());
         let state = states.entry(pane.id.clone()).or_default();
         if state.agent != agent {
             if state.agent.is_some() {
@@ -616,46 +771,136 @@ mod tests {
         assert_eq!(names, ["cm__proj__task__main", "cm__proj__task__1"]);
     }
 
+    /// A fixture `/proc`: one `(pid, stat, cmdline)` row per process.
+    #[derive(Default)]
+    struct FakeProc(Vec<(u32, String, Vec<u8>)>);
+
+    impl FakeProc {
+        /// Add a process. `tpgid` is its terminal's foreground group, `words` its argv.
+        fn with(
+            mut self,
+            pid: u32,
+            ppid: u32,
+            pgrp: u32,
+            tpgid: u32,
+            comm: &str,
+            words: &str,
+        ) -> Self {
+            let stat = format!("{pid} ({comm}) S {ppid} {pgrp} {pgrp} 34817 {tpgid} 4194560 0 0");
+            self.0
+                .push((pid, stat, words.replace(' ', "\0").into_bytes()));
+            self
+        }
+
+        fn row(&self, pid: u32) -> Option<&(u32, String, Vec<u8>)> {
+            self.0.iter().find(|(p, _, _)| *p == pid)
+        }
+    }
+
+    impl ProcSource for FakeProc {
+        fn pids(&self) -> Vec<u32> {
+            self.0.iter().map(|(pid, _, _)| *pid).collect()
+        }
+
+        fn stat(&self, pid: u32) -> Option<String> {
+            self.row(pid).map(|(_, stat, _)| stat.clone())
+        }
+
+        fn cmdline(&self, pid: u32) -> Option<Vec<u8>> {
+            self.row(pid).map(|(_, _, cmdline)| cmdline.clone())
+        }
+    }
+
+    /// Detect the agent of a pane whose leader is pid 100, on `procs`.
+    fn detect(command: &str, procs: &FakeProc) -> Option<AgentKind> {
+        detect_agent(command, 100, &ProcTable::new(procs))
+    }
+
     #[test]
     fn detect_agent_by_command() {
-        assert_eq!(detect_agent("claude", || None), Some(AgentKind::Claude));
-        assert_eq!(detect_agent("opencode", || None), Some(AgentKind::OpenCode));
-        assert_eq!(
-            detect_agent("zsh", || panic!("argv read for non-node")),
-            None
-        );
+        let none = FakeProc::default();
+        assert_eq!(detect("claude", &none), Some(AgentKind::Claude));
+        assert_eq!(detect("opencode", &none), Some(AgentKind::OpenCode));
+        assert_eq!(detect("vim", &none), None);
     }
 
     #[test]
     fn detect_agent_node_wrapper_via_argv() {
-        let argv = || {
-            Some(vec![
-                "node".into(),
-                "/usr/lib/node_modules/codex/bin/codex.js".into(),
-            ])
-        };
-        assert_eq!(detect_agent("node", argv), Some(AgentKind::Codex));
-        let plain = || Some(vec!["node".into(), "server.js".into()]);
-        assert_eq!(detect_agent("node", plain), None);
+        // The shell's foreground job (group 200) is a node script.
+        let codex = FakeProc::default()
+            .with(100, 1, 100, 200, "zsh", "zsh")
+            .with(200, 100, 200, 200, "node", "node /opt/codex/bin/codex.js");
+        assert_eq!(detect("node", &codex), Some(AgentKind::Codex));
+        let plain = FakeProc::default()
+            .with(100, 1, 100, 200, "zsh", "zsh")
+            .with(200, 100, 200, 200, "node", "node server.js");
+        assert_eq!(detect("node", &plain), None);
     }
 
     #[test]
     fn detect_toml_agents_by_process_name() {
-        let gemini = || {
-            Some(vec![
-                "node".into(),
-                "/opt/node_modules/@google/gemini-cli/bundle/gemini.js".into(),
-            ])
-        };
-        assert_eq!(detect_agent("node", gemini), AgentKind::from_id("gemini"));
-        assert_eq!(
-            detect_agent("copilot", || None),
-            AgentKind::from_id("copilot")
-        );
-        assert_eq!(
-            detect_agent("cursor-agent", || None),
-            AgentKind::from_id("cursor")
-        );
+        let gemini = FakeProc::default()
+            .with(100, 1, 100, 200, "zsh", "zsh")
+            .with(
+                200,
+                100,
+                200,
+                200,
+                "node",
+                "node /opt/node_modules/@google/gemini-cli/bundle/gemini.js",
+            );
+        assert_eq!(detect("node", &gemini), AgentKind::from_id("gemini"));
+        let none = FakeProc::default();
+        assert_eq!(detect("copilot", &none), AgentKind::from_id("copilot"));
+        assert_eq!(detect("cursor-agent", &none), AgentKind::from_id("cursor"));
+    }
+
+    #[test]
+    fn zsh_pane_finds_agent_under_wrapper_job() {
+        // `bash x.sh` is the shell's foreground job (group 200); claude is its child.
+        let procs = FakeProc::default()
+            .with(100, 1, 100, 200, "zsh", "zsh")
+            .with(200, 100, 200, 200, "bash", "bash x.sh")
+            .with(201, 200, 200, 200, "claude", "claude");
+        assert_eq!(detect("zsh", &procs), Some(AgentKind::Claude));
+    }
+
+    #[test]
+    fn wrapper_as_pane_process_finds_agent_in_its_group() {
+        // The pane's own process is `bash x.sh`, and it leads the terminal's group.
+        let procs = FakeProc::default()
+            .with(100, 1, 100, 100, "bash", "bash x.sh")
+            .with(101, 100, 100, 100, "claude", "claude");
+        assert_eq!(detect("bash", &procs), Some(AgentKind::Claude));
+    }
+
+    #[test]
+    fn idle_shell_ignores_background_agent() {
+        // The shell owns the terminal (tpgid 100); claude runs in its own group.
+        let procs = FakeProc::default()
+            .with(100, 1, 100, 100, "zsh", "zsh")
+            .with(300, 100, 300, 100, "claude", "claude");
+        assert_eq!(detect("zsh", &procs), None);
+    }
+
+    #[test]
+    fn shell_chain_finds_agent_at_the_bottom() {
+        // bash runs sh as its job (group 200), and sh runs claude without exec.
+        let procs = FakeProc::default()
+            .with(100, 1, 100, 200, "bash", "bash")
+            .with(200, 100, 200, 200, "sh", "sh x.sh")
+            .with(201, 200, 200, 200, "claude", "claude");
+        assert_eq!(detect("bash", &procs), Some(AgentKind::Claude));
+    }
+
+    #[test]
+    fn nearest_agent_wins_over_its_child() {
+        // claude (one hop below the shell) and its opencode child share group 200.
+        let procs = FakeProc::default()
+            .with(100, 1, 100, 200, "zsh", "zsh")
+            .with(200, 100, 200, 200, "claude", "claude")
+            .with(201, 200, 200, 200, "opencode", "opencode");
+        assert_eq!(detect("zsh", &procs), Some(AgentKind::Claude));
     }
 
     #[test]
@@ -680,7 +925,7 @@ mod tests {
         let mut p = pane("%1", "s", "claude", "/same-cwd");
         p.agent_session_id = "sid-1".into();
         let mut states = HashMap::new();
-        refresh_states(&mut states, &[p]);
+        refresh_states_in(&mut states, &[p], &FakeProc::default());
         assert_eq!(states["%1"].agent_session_id.as_deref(), Some("sid-1"));
     }
 
@@ -691,17 +936,17 @@ mod tests {
             pane("%2", "s", "zsh", "/a"),
         ];
         let mut states = HashMap::new();
-        refresh_states(&mut states, &panes);
+        refresh_states_in(&mut states, &panes, &FakeProc::default());
         assert_eq!(states["%1"].agent.as_deref(), Some("claude"));
         assert_eq!(states["%2"].agent, None);
 
         states.get_mut("%1").unwrap().agent_session_id = Some("abc".into());
-        refresh_states(&mut states, &panes);
+        refresh_states_in(&mut states, &panes, &FakeProc::default());
         assert_eq!(states["%1"].agent_session_id.as_deref(), Some("abc"));
 
         // Agent exits (back to the shell): learned id is dropped.
         let panes = vec![pane("%1", "s", "zsh", "/a")];
-        refresh_states(&mut states, &panes);
+        refresh_states_in(&mut states, &panes, &FakeProc::default());
         assert_eq!(states["%1"].agent_session_id, None);
         assert!(!states.contains_key("%2"));
     }
@@ -709,9 +954,17 @@ mod tests {
     #[test]
     fn refresh_states_keeps_hook_data_that_beat_agent_detection() {
         let mut states = HashMap::new();
-        refresh_states(&mut states, &[pane("%1", "s", "zsh", "/a")]);
+        refresh_states_in(
+            &mut states,
+            &[pane("%1", "s", "zsh", "/a")],
+            &FakeProc::default(),
+        );
         states.get_mut("%1").unwrap().agent_session_id = Some("abc".into());
-        refresh_states(&mut states, &[pane("%1", "s", "claude", "/a")]);
+        refresh_states_in(
+            &mut states,
+            &[pane("%1", "s", "claude", "/a")],
+            &FakeProc::default(),
+        );
         assert_eq!(states["%1"].agent.as_deref(), Some("claude"));
         assert_eq!(states["%1"].agent_session_id.as_deref(), Some("abc"));
     }
@@ -917,7 +1170,7 @@ mod tests {
             pane("%4", "s", "zsh", "/b"),
         ];
         let mut states = HashMap::new();
-        refresh_states(&mut states, &panes);
+        refresh_states_in(&mut states, &panes, &FakeProc::default());
 
         let id = |p: Option<&Pane>| p.map(|p| p.id.clone());
         // %2 is in /a, but the event is from /b: the unique agent in /b wins.
