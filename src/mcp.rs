@@ -135,6 +135,8 @@ struct Answer {
 struct CreateSession {
     #[schemars(description = "Session name (no ':' or '.')")]
     name: String,
+    #[schemars(description = "Claude Code session name; defaults to the tmux session name")]
+    agent_name: Option<String>,
     #[schemars(description = "Working directory (~ allowed)")]
     cwd: String,
     #[schemars(
@@ -591,6 +593,7 @@ impl Server {
         self.act(move |inv, _| {
             inv.create_session(
                 &p.name,
+                p.agent_name.as_deref(),
                 &p.cwd,
                 p.agent.as_deref(),
                 p.prompt.as_deref(),

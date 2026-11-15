@@ -459,6 +459,9 @@ pub fn create_session_with(
             "-d",
             "-s",
             &tmux_name,
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-c",
             &work_dir,
             &agent_cmd,
@@ -468,6 +471,8 @@ pub fn create_session_with(
     if !output.status.success() {
         bail!("Failed to create tmux session");
     }
+    let pane = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    persist_agent_session_id_from_command(&pane, &agent_cmd);
 
     // Store metadata in tmux environment for cleanup
     let _ = Command::new("tmux")
@@ -603,6 +608,9 @@ pub fn create_adhoc_session(
             "-d",
             "-s",
             &tmux_name,
+            "-P",
+            "-F",
+            "#{pane_id}",
             "-c",
             project_path,
             &agent_cmd,
@@ -612,6 +620,8 @@ pub fn create_adhoc_session(
     if !output.status.success() {
         bail!("Failed to create tmux session");
     }
+    let pane = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    persist_agent_session_id_from_command(&pane, &agent_cmd);
 
     let _ = Command::new("tmux")
         .args([
@@ -1295,12 +1305,23 @@ pub(crate) fn with_settings(
     settings: Option<&str>,
     name: Option<&str>,
 ) -> Result<String> {
-    let Some(path) = settings.filter(|s| !s.is_empty()) else {
+    let settings = settings.filter(|s| !s.is_empty());
+    if let Some(path) = settings {
+        if !path.starts_with('/') || !Path::new(path).is_file() {
+            bail!("settings must be the absolute path of an existing file: {path:?}");
+        }
+    }
+    let Some(path) = settings else {
+        if agent == AgentKind::Claude {
+            if let Some(name) = name.filter(|n| !n.is_empty()) {
+                let rest = cmd.strip_prefix("claude").ok_or_else(|| {
+                    anyhow::anyhow!("unexpected claude launch, cannot add a session name: {cmd:?}")
+                })?;
+                return Ok(format!("claude --name {}{rest}", shell_escape(name)));
+            }
+        }
         return Ok(cmd);
     };
-    if !path.starts_with('/') || !Path::new(path).is_file() {
-        bail!("settings must be the absolute path of an existing file: {path:?}");
-    }
     let rest_after = |prefix: &str| -> Result<&str> {
         match cmd.strip_prefix(prefix) {
             Some(rest) => Ok(rest),
@@ -1370,7 +1391,11 @@ pub(crate) fn build_agent_command_auto(
             // Claude's folder-trust dialog blocks a fresh session until it is
             // accepted, so record the trust here, as the Codex arm does below.
             ensure_claude_trust(work_dir);
+            let session_id = (!resume).then(|| uuid::Uuid::new_v4().to_string());
             let mut cmd = String::from("claude --dangerously-skip-permissions");
+            if let Some(id) = &session_id {
+                cmd.push_str(&format!(" --session-id {id}"));
+            }
             if resume {
                 cmd.push_str(" --continue");
             }
@@ -1479,6 +1504,25 @@ pub(crate) fn build_agent_command_auto(
             crate::restore::shell_join(&words)
         }
     }
+}
+
+/// Extract and persist a preallocated Claude session ID from a launch command.
+/// The tmux pane option makes it available before Claude's first hook runs
+/// (notably while Claude is waiting for workspace trust).
+pub(crate) fn persist_agent_session_id_from_command(pane: &str, command: &str) {
+    let Some(id) = command_session_id(command) else {
+        return;
+    };
+    crate::inventory::persist_agent_session_id(pane, Some(id));
+}
+
+fn command_session_id(command: &str) -> Option<&str> {
+    command
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .find(|pair| pair[0] == "--session-id")
+        .map(|pair| pair[1].trim_matches('\''))
 }
 
 /// Ensure `work_dir` is marked trusted in `~/.codex/config.toml`, appending a
@@ -3123,6 +3167,55 @@ mod tests {
         assert_eq!(
             with_settings(AgentKind::Claude, cmd.clone(), Some(""), None).unwrap(),
             cmd
+        );
+    }
+
+    #[test]
+    fn with_settings_names_claude_without_a_settings_file() {
+        let cmd = "claude --dangerously-skip-permissions 'hi'".to_string();
+        assert_eq!(
+            with_settings(AgentKind::Claude, cmd, None, Some("project-coord")).unwrap(),
+            "claude --name 'project-coord' --dangerously-skip-permissions 'hi'"
+        );
+    }
+
+    #[test]
+    fn fresh_claude_launch_preallocates_and_persists_its_session_id() {
+        let cmd = build_agent_command_auto(AgentKind::Claude, "/w", None, None, false, true);
+        let id = command_session_id(&cmd).expect("fresh Claude launch includes a session id");
+        assert!(
+            uuid::Uuid::parse_str(id).is_ok(),
+            "session id must be a UUID"
+        );
+
+        let resumed = crate::restore::resume_command(
+            AgentKind::Claude,
+            &cmd.split_whitespace()
+                .map(str::to_owned)
+                .collect::<Vec<_>>(),
+            Some(id),
+        );
+        assert!(resumed.windows(2).any(|pair| pair == ["--resume", id]));
+        assert!(!resumed.iter().any(|arg| arg == "--session-id"));
+    }
+
+    #[test]
+    fn settings_preserve_preallocated_claude_session_id() {
+        let (_dir, path) = settings_file();
+        let cmd = build_agent_command_auto(AgentKind::Claude, "/w", None, None, false, true);
+        let id = command_session_id(&cmd).unwrap().to_owned();
+        let configured =
+            with_settings(AgentKind::Claude, cmd, Some(&path), Some("coordinator")).unwrap();
+
+        assert_eq!(command_session_id(&configured), Some(id.as_str()));
+    }
+
+    #[test]
+    fn command_session_id_ignores_commands_without_preallocated_ids() {
+        assert_eq!(command_session_id("claude --continue"), None);
+        assert_eq!(
+            command_session_id("claude --session-id '550e8400-e29b-41d4-a716-446655440000'"),
+            Some("550e8400-e29b-41d4-a716-446655440000")
         );
     }
 

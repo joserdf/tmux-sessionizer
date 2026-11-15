@@ -499,6 +499,7 @@ impl Inventory {
     pub fn create_session(
         &self,
         name: &str,
+        agent_name: Option<&str>,
         cwd: &str,
         agent: Option<&str>,
         prompt: Option<&str>,
@@ -517,7 +518,12 @@ impl Inventory {
         ) {
             (Some(cmd), settings) => {
                 let kind = AgentKind::from_id(agent.unwrap_or_default()).unwrap_or_default();
-                Some(crate::tmux::with_settings(kind, cmd, settings, Some(name))?)
+                Some(crate::tmux::with_settings(
+                    kind,
+                    cmd,
+                    settings,
+                    agent_name.or(Some(name)),
+                )?)
             }
             (None, Some(_)) => bail!("a settings file needs an agent"),
             (None, None) => None,
@@ -1029,6 +1035,7 @@ fn agent_command(
 /// exits.
 fn launch(pane: &str, command: Option<&str>) {
     if let Some(text) = command {
+        crate::tmux::persist_agent_session_id_from_command(pane, text);
         restore::paste_when_ready(vec![Paste {
             pane: pane.to_string(),
             text: text.to_string(),
