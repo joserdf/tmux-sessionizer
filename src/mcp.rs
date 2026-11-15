@@ -473,6 +473,14 @@ impl Server {
     }
 
     #[tool(
+        description = "Current model and status of the carcara-fallback agent (OpenCode window whose name contains 'fallback'). Parses the 'Model routing: ... · fallback <model> · ...' lines so callers can tell which model is really being used when chatgpt/Claude hit quota and the fallback pauses.",
+        annotations(read_only_hint = true)
+    )]
+    async fn carcara_fallback_model(&self) -> Out {
+        with_inventory(|inv, _| inv.carcara_fallback_model()).await
+    }
+
+    #[tool(
         description = "The last lines of a pane's conversation as plain text, without the TUI chrome (input box, status bar, borders). Pass raw=true for the full screen",
         annotations(read_only_hint = true)
     )]

@@ -391,6 +391,82 @@ impl Inventory {
         Ok(v)
     }
 
+    /// Return the current model and status of the carcara-fallback agent
+    /// (OpenCode pane whose window name contains "fallback"). Parses the
+    /// "Model routing: ... · fallback <model> · ..." lines printed by the
+    /// fallback agent, so callers can tell which model is really being used
+    /// when chatgpt/Claude hit quota and the fallback pauses.
+    pub fn carcara_fallback_model(&self) -> Result<Value> {
+        let mut fallbacks: Vec<Value> = Vec::new();
+        for p in &self.panes {
+            let is_fallback = p
+                .window_name
+                .to_lowercase()
+                .contains("fallback")
+                && self
+                    .state(p)
+                    .and_then(|s| s.agent.as_deref())
+                    == Some("opencode");
+            if !is_fallback {
+                continue;
+            }
+            let target = format!("{}:{}", p.session, p.window_index);
+            let status = self.status(p).map(|s| s.code().to_string());
+            let text = capture(&p.id, 30).unwrap_or_default();
+            let mut model = None;
+            let mut primary = None;
+            let mut paused = false;
+            let mut paused_reason: Option<String> = None;
+            let mut raw_line: Option<String> = None;
+            for line in text.lines() {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                if let Some(rest) = trimmed.strip_prefix("● carcara-fallback: ") {
+                    raw_line = Some(rest.to_owned());
+                    if rest.contains("paused") {
+                        paused = true;
+                        if let Some(reason) = rest
+                            .strip_prefix("paused: ")
+                            .or_else(|| rest.split("paused: ").nth(1))
+                        {
+                            paused_reason = Some(reason.trim().to_owned());
+                        }
+                    }
+                    if let Some(m) = rest.split(" · fallback ").nth(1) {
+                        let m = m.split(" · ").next().unwrap_or(m).trim();
+                        if !m.is_empty() {
+                            model = Some(m.to_owned());
+                        }
+                    }
+                    if let Some(p) = rest.split("Model routing: ").nth(1) {
+                        let p = p.split(" · ").next().unwrap_or(p).trim();
+                        if !p.is_empty() {
+                            primary = Some(p.to_owned());
+                        }
+                    }
+                }
+            }
+            fallbacks.push(json!({
+                "target": target,
+                "pane": p.id,
+                "name": p.window_name,
+                "agent": "opencode",
+                "status": status,
+                "model": model,
+                "primary": primary,
+                "paused": paused,
+                "paused_reason": paused_reason,
+                "raw_line": raw_line,
+            }));
+        }
+        if fallbacks.is_empty() {
+            bail!("no carcara-fallback pane found (looking for opencode window with 'fallback' in name)");
+        }
+        Ok(json!({ "fallbacks": fallbacks }))
+    }
+
     /// The last `lines` of a pane. Unless `raw`, the TUI chrome is removed
     /// (see [`clean_capture`]).
     pub fn read_output(&self, target: &str, lines: usize, raw: bool) -> Result<Value> {
